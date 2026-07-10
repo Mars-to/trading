@@ -36,11 +36,31 @@ streamlit run app.py
 
 默认浏览器会打开本地地址。如果没有自动打开，请访问终端显示的 Local URL。
 
+## 使用 Docker 启动
+
+```bash
+docker compose up --build
+```
+
+启动后访问：
+
+```text
+http://localhost:8501
+```
+
+停止服务：
+
+```bash
+docker compose down
+```
+
 ## 项目结构
 
 ```text
 .
 ├── app.py
+├── Dockerfile
+├── docker-compose.yml
 ├── requirements.txt
 ├── README.md
 └── src
