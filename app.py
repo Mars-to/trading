@@ -8,7 +8,13 @@ import streamlit as st
 
 from src.backtester import BacktestConfig, run_backtest
 from src.data_provider import AStockDataProvider
-from src.strategies import STRATEGY_LIBRARY, SixStepParams, screen_six_step_with_diagnostics
+from src.strategies import (
+    STRATEGY_LIBRARY,
+    SixStepParams,
+    default_history_codes,
+    screen_six_step_from_history,
+    screen_six_step_with_diagnostics,
+)
 
 
 st.set_page_config(
@@ -118,34 +124,62 @@ def page_strategy_intro() -> None:
 def page_screener() -> None:
     st.title("选股")
     provider = get_provider()
+    mode = st.segmented_control("选股数据模式", ["实时快照模式", "历史日线模式"], default="实时快照模式")
     params = make_six_step_params("screen_", intraday_default=False)
 
-    control_cols = st.columns(3)
-    with control_cols[0]:
-        market_limit = st.slider("扫描股票数量", 500, 5000, 3000, 100)
-    with control_cols[1]:
-        max_candidates = st.slider("验证候选数量", 20, 300, 120, 10)
-    with control_cols[2]:
-        include_near_misses = st.toggle("显示候选原因", True)
-
-    st.caption("提示：尾盘战法条件本身很苛刻。默认不强制分时通过，会把接近条件的候选也列出来，方便你判断是数据问题还是条件过严。")
+    include_near_misses = st.toggle("显示候选原因", True)
+    if mode == "实时快照模式":
+        control_cols = st.columns(2)
+        with control_cols[0]:
+            market_limit = st.slider("扫描股票数量", 500, 5000, 3000, 100)
+        with control_cols[1]:
+            max_candidates = st.slider("验证候选数量", 20, 300, 120, 10)
+        st.caption("实时模式适合交易时段和尾盘观察。若接口临时不可用，系统会自动切到演示兜底并显示数据源状态。")
+    else:
+        control_cols = st.columns(3)
+        with control_cols[0]:
+            history_limit = st.slider("历史扫描数量", 20, 500, 120, 20)
+        with control_cols[1]:
+            history_end = st.date_input("历史选股日", date.today())
+        with control_cols[2]:
+            use_custom_codes = st.toggle("手动输入股票池", False)
+        custom_codes = ""
+        if use_custom_codes:
+            custom_codes = st.text_area("股票代码，用逗号分隔", "000001,000002,600000,600519,300750")
+        st.caption("历史模式只依赖日线 K 线。没有实时行情或非交易时段，也能按区间最后一个交易日跑筛选。")
 
     if st.button("开始选股", type="primary", use_container_width=True):
-        with st.spinner("正在获取行情、K线和分时数据..."):
-            result, diagnostics = screen_six_step_with_diagnostics(
-                provider,
-                params,
-                max_candidates=max_candidates,
-                market_limit=market_limit,
-                include_near_misses=include_near_misses,
-            )
+        if mode == "实时快照模式":
+            with st.spinner("正在获取行情、K线和分时数据..."):
+                result, diagnostics = screen_six_step_with_diagnostics(
+                    provider,
+                    params,
+                    max_candidates=max_candidates,
+                    market_limit=market_limit,
+                    include_near_misses=include_near_misses,
+                )
+        else:
+            with st.spinner("正在获取历史日线并筛选..."):
+                if use_custom_codes:
+                    codes = [part.strip() for part in custom_codes.replace("，", ",").split(",") if part.strip()]
+                else:
+                    codes = default_history_codes(provider, history_limit)
+                result, diagnostics = screen_six_step_from_history(
+                    provider,
+                    params,
+                    codes,
+                    history_end,
+                    max_codes=history_limit,
+                    include_near_misses=include_near_misses,
+                )
         st.session_state["screen_result"] = result
         st.session_state["screen_diagnostics"] = diagnostics
         st.session_state["screen_source"] = provider.last_status.message
+        st.session_state["screen_mode"] = mode
 
     source_message = st.session_state.get("screen_source")
     if source_message:
-        st.info(source_message)
+        st.info(f"{st.session_state.get('screen_mode', mode)}：{source_message}")
 
     diagnostics = st.session_state.get("screen_diagnostics", pd.DataFrame())
     if not diagnostics.empty:

@@ -135,6 +135,90 @@ def screen_six_step_with_diagnostics(
     return final, pd.DataFrame(diagnostics)
 
 
+def screen_six_step_from_history(
+    provider: AStockDataProvider,
+    params: SixStepParams,
+    codes: list[str],
+    end_date: pd.Timestamp | str,
+    max_codes: int = 200,
+    include_near_misses: bool = True,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Run the six-step logic from daily bars, useful when live quote data is unavailable."""
+
+    diagnostics: list[dict] = []
+    clean_codes = [code.strip() for code in codes if code.strip()]
+    if max_codes > 0:
+        clean_codes = clean_codes[:max_codes]
+
+    diagnostics.append({"步骤": "股票池", "剩余数量": len(clean_codes), "说明": "历史模式使用日线数据，选股日为区间最后一个交易日"})
+    rows: list[dict] = []
+    end = pd.to_datetime(end_date).date()
+    start = (pd.to_datetime(end_date) - pd.Timedelta(days=max(90, params.lookback_days * 3))).date()
+
+    for code in clean_codes:
+        bars = provider.fetch_daily_bars(code, start, end).sort_values("date").reset_index(drop=True)
+        if len(bars) < max(10, params.lookback_days // 2):
+            continue
+        latest = bars.iloc[-1]
+        recent = bars.tail(params.lookback_days)
+        volume_ma = bars["volume"].rolling(5).mean().iloc[-1]
+        volume_ratio = float(latest["volume"] / volume_ma) if volume_ma and not np.isnan(volume_ma) else 0.0
+        market_value = np.nan
+        has_limit_up = bool((recent["pct_chg"] >= params.limit_up_pct).any())
+
+        conditions = {
+            "涨幅": params.min_pct_chg <= latest["pct_chg"] <= params.max_pct_chg,
+            "历史股性": has_limit_up,
+            "量比": volume_ratio > params.min_volume_ratio,
+            "换手": params.min_turnover <= latest["turnover_rate"] <= params.max_turnover,
+        }
+        passed = all(conditions.values())
+        score = int(sum(conditions.values()) / len(conditions) * 100)
+        reason = [name for name, ok in conditions.items() if not ok]
+
+        if passed or include_near_misses:
+            rows.append(
+                {
+                    "状态": "入选" if passed else "候选",
+                    "评分": score,
+                    "代码": code,
+                    "名称": code,
+                    "选股日": latest["date"],
+                    "收盘价": round(float(latest["close"]), 2),
+                    "涨幅%": round(float(latest["pct_chg"]), 2),
+                    "量比": round(volume_ratio, 2),
+                    "换手率%": round(float(latest["turnover_rate"]), 2),
+                    "总市值(亿元)": market_value,
+                    "近30日涨停": "是" if has_limit_up else "否",
+                    "未入选原因": "通过" if passed else "、".join(reason),
+                }
+            )
+
+    result = pd.DataFrame(rows)
+    if not result.empty:
+        order = result["状态"].map({"入选": 0, "候选": 1}).fillna(2)
+        result = result.assign(_order=order).sort_values(["_order", "评分", "涨幅%"], ascending=[True, False, False])
+        result = result.drop(columns=["_order"]).reset_index(drop=True)
+
+    selected_count = int((result["状态"] == "入选").sum()) if not result.empty else 0
+    diagnostics.append({"步骤": "历史日线筛选", "剩余数量": selected_count, "说明": f"完成 {len(clean_codes)} 只股票扫描，入选 {selected_count} 只"})
+    return result, pd.DataFrame(diagnostics)
+
+
+def default_history_codes(provider: AStockDataProvider, limit: int = 300) -> list[str]:
+    snapshot = provider.fetch_market_snapshot(limit=limit)
+    if not snapshot.empty and "code" in snapshot:
+        return snapshot["code"].dropna().astype(str).head(limit).tolist()
+    prefixes = ["000", "001", "002", "300", "600", "601", "603", "605"]
+    codes: list[str] = []
+    for prefix in prefixes:
+        for i in range(1, 80):
+            codes.append(f"{prefix}{i:03d}")
+            if len(codes) >= limit:
+                return codes
+    return codes
+
+
 def prepare_yang_signal(
     bars: pd.DataFrame,
     params: SixStepParams,
