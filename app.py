@@ -8,7 +8,7 @@ import streamlit as st
 
 from src.backtester import BacktestConfig, run_backtest
 from src.data_provider import AStockDataProvider
-from src.strategies import STRATEGY_LIBRARY, SixStepParams, screen_six_step
+from src.strategies import STRATEGY_LIBRARY, SixStepParams, screen_six_step_with_diagnostics
 
 
 st.set_page_config(
@@ -29,7 +29,7 @@ CUSTOM_CSS = """
   --line: #d9e0dd;
   --panel: #f8faf9;
 }
-.block-container { padding-top: 1.5rem; max-width: 1320px; }
+.block-container { padding-top: 1.4rem; max-width: 1320px; }
 h1, h2, h3 { color: var(--ink); letter-spacing: 0; }
 [data-testid="stSidebar"] { background: #f3f7f5; border-right: 1px solid var(--line); }
 .metric-tile {
@@ -37,6 +37,7 @@ h1, h2, h3 { color: var(--ink); letter-spacing: 0; }
   border-radius: 8px;
   padding: 14px 16px;
   background: var(--panel);
+  min-height: 82px;
 }
 .metric-label { color: var(--muted); font-size: 13px; }
 .metric-value { color: var(--ink); font-size: 24px; font-weight: 700; margin-top: 4px; }
@@ -65,7 +66,7 @@ def get_provider() -> AStockDataProvider:
     return AStockDataProvider()
 
 
-def make_six_step_params(prefix: str = "") -> SixStepParams:
+def make_six_step_params(prefix: str = "", intraday_default: bool = False) -> SixStepParams:
     c1, c2, c3 = st.columns(3)
     with c1:
         min_pct = st.number_input("最低涨幅%", 0.0, 20.0, 3.0, 0.1, key=f"{prefix}min_pct")
@@ -78,7 +79,7 @@ def make_six_step_params(prefix: str = "") -> SixStepParams:
     with c3:
         min_turnover = st.number_input("最低换手率%", 0.0, 50.0, 5.0, 0.1, key=f"{prefix}min_turnover")
         max_turnover = st.number_input("最高换手率%", 0.0, 50.0, 10.0, 0.1, key=f"{prefix}max_turnover")
-        require_intraday = st.toggle("启用强势分时过滤", True, key=f"{prefix}intraday")
+        require_intraday = st.toggle("强制分时通过", intraday_default, key=f"{prefix}intraday")
     return SixStepParams(
         min_pct_chg=min_pct,
         max_pct_chg=max_pct,
@@ -92,41 +93,85 @@ def make_six_step_params(prefix: str = "") -> SixStepParams:
     )
 
 
+def metric_tile(label: str, value: str) -> None:
+    st.markdown(
+        f"<div class='metric-tile'><div class='metric-label'>{label}</div><div class='metric-value'>{value}</div></div>",
+        unsafe_allow_html=True,
+    )
+
+
 def page_strategy_intro() -> None:
     st.title("杨永兴尾盘战法量化系统")
-    st.caption("以尾盘强势确认、历史股性和交易活跃度为核心的 A 股量化研究工具")
+    st.caption("尾盘强势确认、历史股性和交易活跃度结合的 A 股量化研究工具")
     rules = [
         ("涨幅控制", "选股当日涨幅在 3%-5% 之间，避免过弱和过度一致的标的。"),
         ("历史股性", "近 30 个交易日内至少出现 1 次涨停，说明股票具备短线弹性。"),
         ("流通盘", "总市值小于 200 亿元，优先关注更容易被资金推动的中小市值股票。"),
         ("量能放大", "当日量比大于 1，确认成交活跃度较近期均值提升。"),
         ("换手充分", "当日换手率在 5%-10% 之间，过滤交易不足或过热分歧的标的。"),
-        ("强势分时", "全天价格多数时间在分时均线上方运行，14:30 后刷新日内新高，回踩不破支撑位。"),
+        ("强势分时", "价格多数时间在分时均线上方，14:30 后刷新日内新高，回踩不破支撑。"),
     ]
     for title, body in rules:
         st.markdown(f"<div class='rule'><b>{title}</b><br>{body}</div>", unsafe_allow_html=True)
-
-    st.info("系统支持调整阈值后一键重新选股和回测，也可切换经典技术指标策略进行对照研究。")
 
 
 def page_screener() -> None:
     st.title("选股")
     provider = get_provider()
-    params = make_six_step_params("screen_")
-    max_candidates = st.slider("初筛后分时验证数量", 20, 300, 120, 10)
+    params = make_six_step_params("screen_", intraday_default=False)
+
+    control_cols = st.columns(3)
+    with control_cols[0]:
+        market_limit = st.slider("扫描股票数量", 500, 5000, 3000, 100)
+    with control_cols[1]:
+        max_candidates = st.slider("验证候选数量", 20, 300, 120, 10)
+    with control_cols[2]:
+        include_near_misses = st.toggle("显示候选原因", True)
+
+    st.caption("提示：尾盘战法条件本身很苛刻。默认不强制分时通过，会把接近条件的候选也列出来，方便你判断是数据问题还是条件过严。")
 
     if st.button("开始选股", type="primary", use_container_width=True):
-        with st.spinner("正在获取行情、K 线和分时数据..."):
-            result = screen_six_step(provider, params, max_candidates=max_candidates)
+        with st.spinner("正在获取行情、K线和分时数据..."):
+            result, diagnostics = screen_six_step_with_diagnostics(
+                provider,
+                params,
+                max_candidates=max_candidates,
+                market_limit=market_limit,
+                include_near_misses=include_near_misses,
+            )
         st.session_state["screen_result"] = result
+        st.session_state["screen_diagnostics"] = diagnostics
+        st.session_state["screen_source"] = provider.last_status.message
+
+    source_message = st.session_state.get("screen_source")
+    if source_message:
+        st.info(source_message)
+
+    diagnostics = st.session_state.get("screen_diagnostics", pd.DataFrame())
+    if not diagnostics.empty:
+        st.subheader("筛选漏斗")
+        cols = st.columns(min(len(diagnostics), 5))
+        for idx, row in diagnostics.iterrows():
+            with cols[idx % len(cols)]:
+                metric_tile(str(row["步骤"]), str(row["剩余数量"]))
+        st.dataframe(diagnostics, use_container_width=True, hide_index=True)
 
     result = st.session_state.get("screen_result", pd.DataFrame())
     if result.empty:
-        st.warning("暂无选股结果。可以调整参数后重新运行，或关闭强势分时过滤扩大样本。")
+        st.warning("当前参数下没有入选或候选股票。请放宽涨幅、市值、换手率，或提高扫描股票数量。")
         return
 
-    st.subheader(f"选股结果：{len(result)} 只")
-    st.dataframe(result, use_container_width=True, hide_index=True)
+    selected = result[result["状态"] == "入选"]
+    candidates = result[result["状态"] != "入选"]
+    st.subheader(f"选股结果：入选 {len(selected)} 只，候选 {len(candidates)} 只")
+
+    tab_selected, tab_all = st.tabs(["入选优先", "完整明细"])
+    with tab_selected:
+        display = result.head(80)
+        st.dataframe(display, use_container_width=True, hide_index=True)
+    with tab_all:
+        st.dataframe(result, use_container_width=True, hide_index=True)
+
     csv = result.to_csv(index=False).encode("utf-8-sig")
     st.download_button("导出 CSV", csv, "yang_yongxing_screen_result.csv", "text/csv", use_container_width=True)
 
@@ -148,13 +193,12 @@ def page_backtest() -> None:
         strategy_params = {}
         if strategy_name == "杨永兴尾盘六步筛选法":
             st.markdown("**策略参数**")
-            strategy_params["six_step_params"] = make_six_step_params("bt_")
+            strategy_params["six_step_params"] = make_six_step_params("bt_", intraday_default=False)
         elif strategy_name == "MA均线金叉":
             strategy_params["fast"] = st.number_input("短均线", 2, 60, 5, 1)
             strategy_params["slow"] = st.number_input("长均线", 5, 250, 20, 1)
         elif strategy_name == "RSI超卖反弹":
             strategy_params["lower"] = st.number_input("RSI 超卖阈值", 5, 50, 30, 1)
-
         run = st.button("运行回测", type="primary", use_container_width=True)
 
     with right:
@@ -162,11 +206,22 @@ def page_backtest() -> None:
             st.info("设置参数后点击运行回测。")
             return
 
-        with st.spinner("正在加载历史行情并计算绩效..."):
-            bars = provider.fetch_daily_bars(code, start_date, end_date)
-            config = BacktestConfig(initial_cash=initial_cash, fee_rate=fee_rate, holding_days=holding_days, stop_loss=stop_loss, take_profit=take_profit)
-            result = run_backtest(bars, strategy_name, config, strategy_params)
+        try:
+            with st.spinner("正在加载历史行情并计算绩效..."):
+                bars = provider.fetch_daily_bars(code, start_date, end_date)
+                config = BacktestConfig(
+                    initial_cash=initial_cash,
+                    fee_rate=fee_rate,
+                    holding_days=holding_days,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                )
+                result = run_backtest(bars, strategy_name, config, strategy_params)
+        except Exception as exc:
+            st.error(f"回测失败：{exc}")
+            return
 
+        st.caption(f"行情数据源：{bars.attrs.get('source', 'unknown')}，样本 {len(bars)} 个交易日")
         metrics = result["metrics"]
         metric_cols = st.columns(4)
         metric_items = [
@@ -180,7 +235,7 @@ def page_backtest() -> None:
         ]
         for idx, (label, value) in enumerate(metric_items):
             with metric_cols[idx % 4]:
-                st.markdown(f"<div class='metric-tile'><div class='metric-label'>{label}</div><div class='metric-value'>{value}</div></div>", unsafe_allow_html=True)
+                metric_tile(label, value)
 
         equity_fig = go.Figure()
         equity_fig.add_trace(go.Scatter(x=result["equity_curve"]["date"], y=result["equity_curve"]["equity"], mode="lines", name="净值"))
@@ -195,7 +250,7 @@ def page_backtest() -> None:
         st.subheader("交易记录")
         trades = result["trades"]
         if trades.empty:
-            st.warning("当前区间没有触发交易。")
+            st.warning("当前区间没有触发交易。可以放宽策略参数，或切换 MA/MACD/KDJ 等策略做对照。")
         else:
             st.dataframe(trades, use_container_width=True, hide_index=True)
 
@@ -237,7 +292,7 @@ def main() -> None:
     st.sidebar.title("导航")
     page = st.sidebar.radio("页面", ["策略说明", "选股", "回测", "策略库", "风险提示"])
     st.sidebar.markdown("---")
-    st.sidebar.caption("数据源：a-stock-data 风格适配层 + A 股直连接口")
+    st.sidebar.caption("数据源：A 股直连接口 + 演示兜底")
 
     if page == "策略说明":
         page_strategy_intro()

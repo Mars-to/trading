@@ -27,13 +27,11 @@ def run_backtest(
         raise ValueError("回测数据不足，至少需要 30 个交易日。")
 
     data = bars.sort_values("date").reset_index(drop=True).copy()
-    signal = build_strategy_signal(strategy_name, data, strategy_params)
-    data["signal"] = signal
+    data["signal"] = build_strategy_signal(strategy_name, data, strategy_params)
 
     cash = config.initial_cash
     shares = 0
     entry_price = 0.0
-    entry_date = None
     holding_count = 0
     equity_records: list[dict] = []
     trade_records: list[dict] = []
@@ -56,13 +54,14 @@ def run_backtest(
             if exit_reason:
                 gross = shares * close
                 fee = gross * config.fee_rate
-                cash = gross - fee
-                profit = cash - config.initial_cash if len(trade_records) == 0 else gross - fee - trade_records[-1]["买入金额"]
+                sell_amount = gross - fee
+                profit = sell_amount - trade_records[-1]["买入金额"]
+                cash += sell_amount
                 trade_records[-1].update(
                     {
                         "卖出日期": current_date,
                         "卖出价": round(close, 2),
-                        "卖出金额": round(gross - fee, 2),
+                        "卖出金额": round(sell_amount, 2),
                         "收益率%": round(pnl_pct * 100 - config.fee_rate * 100 * 2, 2),
                         "盈亏": round(profit, 2),
                         "退出原因": exit_reason,
@@ -70,25 +69,22 @@ def run_backtest(
                 )
                 shares = 0
                 entry_price = 0.0
-                entry_date = None
                 holding_count = 0
 
-        can_buy = shares == 0 and bool(row["signal"])
-        if can_buy and i < len(data) - 1:
-            fee_adjusted_cash = cash * (1 - config.fee_rate)
-            shares = int(fee_adjusted_cash / close / 100) * 100
+        if shares == 0 and bool(row["signal"]) and i < len(data) - 1:
+            shares = int((cash * (1 - config.fee_rate)) / close / 100) * 100
             if shares > 0:
                 cost = shares * close
                 fee = cost * config.fee_rate
-                cash -= cost + fee
+                buy_amount = cost + fee
+                cash -= buy_amount
                 entry_price = close
-                entry_date = current_date
                 holding_count = 0
                 trade_records.append(
                     {
-                        "买入日期": entry_date,
+                        "买入日期": current_date,
                         "买入价": round(entry_price, 2),
-                        "买入金额": round(cost + fee, 2),
+                        "买入金额": round(buy_amount, 2),
                         "卖出日期": pd.NaT,
                         "卖出价": np.nan,
                         "卖出金额": np.nan,
@@ -99,22 +95,22 @@ def run_backtest(
                 )
 
         market_value = shares * close
-        equity = cash + market_value
-        equity_records.append({"date": current_date, "equity": equity, "cash": cash, "position_value": market_value})
+        equity_records.append({"date": current_date, "equity": cash + market_value, "cash": cash, "position_value": market_value})
 
     if shares > 0:
         last = data.iloc[-1]
         close = float(last["close"])
         gross = shares * close
         fee = gross * config.fee_rate
-        cash += gross - fee
+        sell_amount = gross - fee
         pnl_pct = close / entry_price - 1
-        profit = gross - fee - trade_records[-1]["买入金额"]
+        profit = sell_amount - trade_records[-1]["买入金额"]
+        cash += sell_amount
         trade_records[-1].update(
             {
                 "卖出日期": last["date"],
                 "卖出价": round(close, 2),
-                "卖出金额": round(gross - fee, 2),
+                "卖出金额": round(sell_amount, 2),
                 "收益率%": round(pnl_pct * 100 - config.fee_rate * 100 * 2, 2),
                 "盈亏": round(profit, 2),
                 "退出原因": "期末平仓",
@@ -126,9 +122,13 @@ def run_backtest(
 
     equity_curve = pd.DataFrame(equity_records)
     trades = pd.DataFrame(trade_records)
-    metrics = calculate_metrics(equity_curve, trades, config.initial_cash)
-    drawdown_curve = calculate_drawdown(equity_curve)
-    return {"equity_curve": equity_curve, "drawdown_curve": drawdown_curve, "trades": trades, "metrics": metrics, "bars": data}
+    return {
+        "equity_curve": equity_curve,
+        "drawdown_curve": calculate_drawdown(equity_curve),
+        "trades": trades,
+        "metrics": calculate_metrics(equity_curve, trades, config.initial_cash),
+        "bars": data,
+    }
 
 
 def calculate_metrics(equity_curve: pd.DataFrame, trades: pd.DataFrame, initial_cash: float) -> dict:

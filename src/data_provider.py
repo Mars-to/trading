@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from typing import Iterable
 
 import numpy as np
@@ -21,11 +21,18 @@ class IntradaySignal:
     note: str
 
 
+@dataclass(frozen=True)
+class DataSourceStatus:
+    source: str
+    message: str
+
+
 class AStockDataProvider:
-    """A lightweight adapter inspired by a-stock-data direct-source design."""
+    """A-stock data adapter with Eastmoney live data and deterministic demo fallback."""
 
     def __init__(self, timeout: int = 8) -> None:
         self.timeout = timeout
+        self.last_status = DataSourceStatus("unknown", "尚未请求数据")
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -39,25 +46,35 @@ class AStockDataProvider:
 
     def fetch_market_snapshot(self, limit: int = 5000) -> pd.DataFrame:
         url = "https://push2.eastmoney.com/api/qt/clist/get"
-        params = {
-            "pn": 1,
-            "pz": limit,
-            "po": 1,
-            "np": 1,
-            "ut": EASTMONEY_TOKEN,
-            "fltt": 2,
-            "invt": 2,
-            "fid": "f3",
-            "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
-            "fields": "f12,f14,f2,f3,f4,f5,f6,f7,f8,f10,f20,f21,f22,f23",
-        }
         try:
-            payload = self.session.get(url, params=params, timeout=self.timeout).json()
-            rows = payload.get("data", {}).get("diff") or []
+            rows: list[dict] = []
+            page_size = 100
+            pages = max(1, int(np.ceil(limit / page_size)))
+            for page in range(1, pages + 1):
+                params = {
+                    "pn": page,
+                    "pz": page_size,
+                    "po": 1,
+                    "np": 1,
+                    "ut": EASTMONEY_TOKEN,
+                    "fltt": 2,
+                    "invt": 2,
+                    "fid": "f3",
+                    "fs": "m:0+t:6,m:0+t:80,m:1+t:2,m:1+t:23",
+                    "fields": "f12,f14,f2,f3,f4,f5,f6,f7,f8,f10,f20,f21,f22,f23",
+                }
+                payload = self.session.get(url, params=params, timeout=self.timeout).json()
+                page_rows = payload.get("data", {}).get("diff") or []
+                if not page_rows:
+                    break
+                rows.extend(page_rows)
+                if len(rows) >= limit:
+                    break
+
             if not rows:
                 raise ValueError("empty market snapshot")
-            data = pd.DataFrame(rows)
-            data = data.rename(
+
+            data = pd.DataFrame(rows[:limit]).rename(
                 columns={
                     "f12": "code",
                     "f14": "name",
@@ -75,21 +92,25 @@ class AStockDataProvider:
                     "f23": "pb",
                 }
             )
-            return self._normalise_snapshot(data)
-        except Exception:
-            return self._demo_snapshot(limit=min(limit, 300))
+            result = self._normalise_snapshot(data)
+            result.attrs["source"] = "eastmoney"
+            self.last_status = DataSourceStatus("eastmoney", f"东方财富实时快照，已获取 {len(result)} 只股票")
+            return result
+        except Exception as exc:
+            result = self._demo_snapshot(limit=min(limit, 500))
+            result.attrs["source"] = "demo"
+            self.last_status = DataSourceStatus("demo", f"实时数据不可用，已切换演示数据：{exc}")
+            return result
 
     def fetch_daily_bars(self, code: str, start: date | str, end: date | str) -> pd.DataFrame:
-        start_s = self._date_to_ymd(start)
-        end_s = self._date_to_ymd(end)
         url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
         params = {
             "secid": self._secid(code),
             "ut": EASTMONEY_TOKEN,
             "klt": 101,
             "fqt": 1,
-            "beg": start_s,
-            "end": end_s,
+            "beg": self._date_to_ymd(start),
+            "end": self._date_to_ymd(end),
             "fields1": "f1,f2,f3,f4,f5,f6",
             "fields2": "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61",
         }
@@ -119,9 +140,13 @@ class AStockDataProvider:
             numeric_cols = [c for c in data.columns if c != "date"]
             data[numeric_cols] = data[numeric_cols].apply(pd.to_numeric, errors="coerce")
             data["code"] = code
-            return data.dropna(subset=["close"]).reset_index(drop=True)
+            result = data.dropna(subset=["close"]).reset_index(drop=True)
+            result.attrs["source"] = "eastmoney"
+            return result
         except Exception:
-            return self._demo_daily_bars(code, start, end)
+            result = self._demo_daily_bars(code, start, end)
+            result.attrs["source"] = "demo"
+            return result
 
     def fetch_intraday_bars(self, code: str) -> pd.DataFrame:
         url = "https://push2his.eastmoney.com/api/qt/stock/trends2/get"
@@ -146,9 +171,13 @@ class AStockDataProvider:
             data["datetime"] = pd.to_datetime(data["datetime"])
             for col in ["price", "volume", "amount", "avg_price"]:
                 data[col] = pd.to_numeric(data[col], errors="coerce")
-            return data.dropna(subset=["price", "avg_price"]).reset_index(drop=True)
+            result = data.dropna(subset=["price", "avg_price"]).reset_index(drop=True)
+            result.attrs["source"] = "eastmoney"
+            return result
         except Exception:
-            return self._demo_intraday_bars(code)
+            result = self._demo_intraday_bars(code)
+            result.attrs["source"] = "demo"
+            return result
 
     def intraday_strength(self, code: str) -> IntradaySignal:
         data = self.fetch_intraday_bars(code)
@@ -166,6 +195,8 @@ class AStockDataProvider:
         support_held = bool((after_refresh["price"] >= after_support * 0.995).all()) if not after_refresh.empty else False
         passed = above_vwap_ratio >= 0.85 and high_after_1430 and support_held
         note = "通过" if passed else "未通过"
+        if data.attrs.get("source") == "demo":
+            note += "（演示分时）"
         return IntradaySignal(passed, above_vwap_ratio, high_after_1430, support_held, note)
 
     def _normalise_snapshot(self, data: pd.DataFrame) -> pd.DataFrame:
@@ -233,6 +264,9 @@ class AStockDataProvider:
         drift = rng.normal(0.0004, 0.0008, len(dates))
         shock = rng.normal(0, 0.022, len(dates))
         close = 20 * np.exp(np.cumsum(drift + shock))
+        if len(close) > 12:
+            limit_idx = max(1, len(close) - 20)
+            close[limit_idx] = close[limit_idx - 1] * 1.101
         open_ = close * (1 + rng.normal(0, 0.01, len(dates)))
         high = np.maximum(open_, close) * (1 + rng.uniform(0.001, 0.035, len(dates)))
         low = np.minimum(open_, close) * (1 - rng.uniform(0.001, 0.035, len(dates)))
@@ -266,7 +300,9 @@ class AStockDataProvider:
         base = 18 + seed % 20
         trend = np.linspace(0, 0.9, len(times))
         noise = rng.normal(0, 0.05, len(times)).cumsum() / 8
-        late_push = np.where(np.arange(len(times)) > len(times) * 0.85, np.linspace(0, 0.55, len(times)), 0)
+        late_push = np.zeros(len(times))
+        start = int(len(times) * 0.85)
+        late_push[start:] = np.linspace(0, 0.55, len(times) - start)
         price = base + trend + noise + late_push
         avg_price = pd.Series(price).expanding().mean().to_numpy() * 0.998
         return pd.DataFrame(
