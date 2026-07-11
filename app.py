@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import streamlit as st
 
 from src.backtester import BacktestConfig, run_backtest
@@ -11,6 +12,7 @@ from src.data_provider import AStockDataProvider
 from src.strategies import (
     STRATEGY_LIBRARY,
     SixStepParams,
+    build_strategy_signal,
     default_history_codes,
     screen_six_step_from_history,
     screen_six_step_with_diagnostics,
@@ -365,7 +367,7 @@ def panel_title(title: str, caption: str | None = None) -> None:
 
 
 def sidebar_nav() -> str:
-    pages = ["策略说明", "选股", "回测", "策略库", "风险提示"]
+    pages = ["策略说明", "选股", "个股详情", "回测", "策略库", "风险提示"]
     if "active_page" not in st.session_state:
         st.session_state["active_page"] = "选股"
 
@@ -454,6 +456,183 @@ def style_result_table(df: pd.DataFrame):
     if "涨幅%" in df.columns:
         styler = styler.map(color_pct, subset=["涨幅%"])
     return styler
+
+
+def clean_stock_code(code: str) -> str:
+    return str(code).strip().upper().replace(".SH", "").replace(".SZ", "")
+
+
+def option_from_result_row(row: pd.Series) -> str:
+    code = clean_stock_code(row.get("代码", ""))
+    name = str(row.get("名称", code))
+    status = str(row.get("状态", ""))
+    score = row.get("评分", "")
+    suffix = f" | {status}" if status else ""
+    score_text = f" | 评分 {score}" if score != "" else ""
+    return f"{code} {name}{suffix}{score_text}"
+
+
+def extract_code_from_option(option: str) -> str:
+    return clean_stock_code(option.split()[0]) if option else ""
+
+
+def build_stock_detail_figure(bars: pd.DataFrame) -> go.Figure:
+    data = bars.sort_values("date").copy()
+    for window in (5, 10, 20):
+        data[f"ma{window}"] = data["close"].rolling(window).mean()
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.04,
+        row_heights=[0.72, 0.28],
+        specs=[[{"type": "candlestick"}], [{"type": "bar"}]],
+    )
+    fig.add_trace(
+        go.Candlestick(
+            x=data["date"],
+            open=data["open"],
+            high=data["high"],
+            low=data["low"],
+            close=data["close"],
+            name="日K",
+            increasing_line_color="#0f8a62",
+            decreasing_line_color="#b64b3a",
+        ),
+        row=1,
+        col=1,
+    )
+    ma_colors = {5: "#185c55", 10: "#2e69bd", 20: "#c7872c"}
+    for window, color in ma_colors.items():
+        fig.add_trace(
+            go.Scatter(
+                x=data["date"],
+                y=data[f"ma{window}"],
+                mode="lines",
+                name=f"MA{window}",
+                line=dict(color=color, width=1.8),
+            ),
+            row=1,
+            col=1,
+        )
+    volume_color = data["close"].ge(data["open"]).map({True: "#9bd3bf", False: "#e2a497"})
+    fig.add_trace(
+        go.Bar(x=data["date"], y=data["volume"], name="成交量", marker_color=volume_color),
+        row=2,
+        col=1,
+    )
+    fig.update_layout(
+        height=560,
+        margin=dict(l=8, r=8, t=20, b=8),
+        plot_bgcolor="#ffffff",
+        paper_bgcolor="#ffffff",
+        xaxis_rangeslider_visible=False,
+        legend=dict(orientation="h", y=1.02, x=0),
+    )
+    fig.update_yaxes(title_text="价格", row=1, col=1)
+    fig.update_yaxes(title_text="成交量", row=2, col=1)
+    return fig
+
+
+def render_stock_detail(provider: AStockDataProvider, code: str, name: str | None = None, key: str = "detail") -> None:
+    clean_code = clean_stock_code(code)
+    if not clean_code:
+        st.info("请选择或输入股票代码查看日线详情。")
+        return
+
+    lookback_days = st.slider("日线区间", 60, 720, 240, 30, key=f"{key}_lookback")
+    end = date.today()
+    start = end - timedelta(days=lookback_days * 2)
+    try:
+        with st.spinner(f"正在加载 {clean_code} 日线数据..."):
+            bars = provider.fetch_daily_bars(clean_code, start, end)
+    except Exception as exc:
+        st.error(f"加载个股日线失败：{exc}")
+        return
+
+    if bars.empty:
+        st.warning("没有获取到该股票的日线数据。")
+        return
+
+    data = bars.sort_values("date").tail(lookback_days).reset_index(drop=True)
+    latest = data.iloc[-1]
+    title_name = name or clean_code
+    panel_title(f"{clean_code} {title_name} 日线详情", f"数据源：{data.attrs.get('source', bars.attrs.get('source', 'unknown'))}，样本 {len(data)} 个交易日")
+
+    metric_cols = st.columns(4)
+    pct = float(latest.get("pct_chg", 0))
+    with metric_cols[0]:
+        metric_tile_colored("最新收盘", f"{float(latest['close']):.2f}", "green" if pct >= 0 else "red")
+    with metric_cols[1]:
+        metric_tile_colored("当日涨幅", f"{pct:.2f}%", "green" if pct >= 0 else "red")
+    with metric_cols[2]:
+        metric_tile_colored("换手率", f"{float(latest.get('turnover_rate', 0)):.2f}%", "blue")
+    with metric_cols[3]:
+        metric_tile_colored("成交量", f"{float(latest.get('volume', 0)) / 10000:.1f}万", "amber")
+
+    st.plotly_chart(build_stock_detail_figure(data), use_container_width=True)
+
+    detail_cols = ["date", "open", "high", "low", "close", "pct_chg", "turnover_rate", "volume", "amount"]
+    existing = [col for col in detail_cols if col in data.columns]
+    st.dataframe(data[existing].tail(30), use_container_width=True, hide_index=True)
+
+
+def screen_strategy_library_from_history(
+    provider: AStockDataProvider,
+    strategy_name: str,
+    codes: list[str],
+    end_date: date,
+    max_codes: int,
+    recent_signal_days: int,
+    strategy_params: dict | None = None,
+    include_watchlist: bool = True,
+) -> pd.DataFrame:
+    rows: list[dict] = []
+    clean_codes = [clean_stock_code(code) for code in codes if clean_stock_code(code)]
+    clean_codes = clean_codes[:max_codes]
+    start = pd.to_datetime(end_date).date() - timedelta(days=420)
+
+    for code in clean_codes:
+        try:
+            bars = provider.fetch_daily_bars(code, start, end_date).sort_values("date").reset_index(drop=True)
+            if len(bars) < 35:
+                continue
+            signals = build_strategy_signal(strategy_name, bars, strategy_params)
+            recent = signals.tail(recent_signal_days)
+            latest = bars.iloc[-1]
+            hit_latest = bool(signals.iloc[-1])
+            hit_recent = bool(recent.any())
+            if not hit_recent and not include_watchlist:
+                continue
+
+            signal_date = bars.loc[signals[signals].index[-1], "date"] if signals.any() else pd.NaT
+            distance = (pd.to_datetime(latest["date"]) - pd.to_datetime(signal_date)).days if pd.notna(signal_date) else None
+            score = 100 if hit_latest else max(0, 90 - int(distance or 99) * 8) if hit_recent else 50
+            rows.append(
+                {
+                    "状态": "入选" if hit_latest else "候选" if hit_recent else "观察",
+                    "评分": score,
+                    "代码": code,
+                    "名称": code,
+                    "策略": strategy_name,
+                    "信号日期": signal_date,
+                    "收盘价": round(float(latest["close"]), 2),
+                    "涨幅%": round(float(latest.get("pct_chg", 0)), 2),
+                    "换手率%": round(float(latest.get("turnover_rate", 0)), 2),
+                    "数据源": bars.attrs.get("source", "unknown"),
+                    "说明": "当日触发" if hit_latest else "近期触发" if hit_recent else "未触发，观察池",
+                }
+            )
+        except Exception:
+            continue
+
+    result = pd.DataFrame(rows)
+    if not result.empty:
+        order = result["状态"].map({"入选": 0, "候选": 1, "观察": 2}).fillna(3)
+        result = result.assign(_order=order).sort_values(["_order", "评分", "涨幅%"], ascending=[True, False, False])
+        result = result.drop(columns=["_order"]).reset_index(drop=True)
+    return result
 
 
 def page_strategy_intro() -> None:
@@ -603,6 +782,17 @@ def page_screener() -> None:
             fig.update_layout(height=300, margin=dict(l=10, r=10, t=20, b=20), yaxis_range=[0, 100], showlegend=False)
             st.plotly_chart(fig, use_container_width=True)
 
+    with st.container(border=True):
+        panel_title("股票详情", "从选股结果中选择一只股票，查看日线、均线、成交量和最近明细。")
+        options = [option_from_result_row(row) for _, row in result.head(120).iterrows()]
+        selected_option = st.selectbox("选择股票查看详情", options, key="screen_stock_detail_select")
+        selected_code = extract_code_from_option(selected_option)
+        selected_name = ""
+        matched = result[result["代码"].astype(str) == selected_code]
+        if not matched.empty:
+            selected_name = str(matched.iloc[0].get("名称", selected_code))
+        render_stock_detail(provider, selected_code, selected_name, key="screen_stock_detail")
+
 
 def page_backtest() -> None:
     page_header("策略回测报告", "配置股票、资金和策略参数，生成净值、回撤与交易记录", "历史K线回测", "REPORT")
@@ -696,8 +886,24 @@ def page_backtest() -> None:
                 st.dataframe(trades, use_container_width=True, hide_index=True)
 
 
+def page_stock_detail() -> None:
+    page_header("个股详情", "独立输入股票代码，查看日线走势、均线和成交量", "日线分析", "DETAIL")
+    provider = get_provider()
+    with st.container(border=True):
+        panel_title("股票查询", "支持 000001、600000、300750 等 A 股代码。")
+        c1, c2 = st.columns([1, 1])
+        with c1:
+            code = st.text_input("股票代码", "000001", key="standalone_detail_code")
+        with c2:
+            name = st.text_input("股票名称备注", "", key="standalone_detail_name")
+
+    with st.container(border=True):
+        render_stock_detail(provider, code, name or code, key="standalone_detail")
+
+
 def page_strategy_library() -> None:
     page_header("策略库", "内置经典指标策略，可作为尾盘战法的对照组", "策略数量：6", "LIB")
+    provider = get_provider()
     cols = st.columns(2)
     for idx, item in enumerate(STRATEGY_LIBRARY):
         with cols[idx % 2]:
@@ -711,6 +917,77 @@ def page_strategy_library() -> None:
                 """,
                 unsafe_allow_html=True,
             )
+
+    with st.container(border=True):
+        panel_title("独立策略选股", "不依赖尾盘六步筛选，可直接选择任意内置策略扫描股票池。")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            strategy_name = st.selectbox("选择策略", [item["name"] for item in STRATEGY_LIBRARY], key="lib_strategy_name")
+            scan_limit = st.slider("扫描股票数量", 20, 500, 120, 20, key="lib_scan_limit")
+        with c2:
+            end_date = st.date_input("选股日期", date.today(), key="lib_end_date")
+            recent_signal_days = st.slider("近期信号窗口", 1, 20, 5, 1, key="lib_signal_days")
+        with c3:
+            pool_mode = st.segmented_control("股票池", ["默认股票池", "手动股票池"], default="默认股票池", key="lib_pool_mode")
+            include_watchlist = st.toggle("显示观察池", False, key="lib_include_watchlist")
+
+        custom_codes = ""
+        if pool_mode == "手动股票池":
+            custom_codes = st.text_area("股票代码，用逗号分隔", "000001,000002,600000,600519,300750", key="lib_custom_codes")
+
+        strategy_params: dict = {}
+        if strategy_name == "杨永兴尾盘六步筛选法":
+            st.markdown("**尾盘战法参数**")
+            strategy_params["six_step_params"] = make_six_step_params("lib_yang_", intraday_default=False)
+        elif strategy_name == "MA均线金叉":
+            p1, p2 = st.columns(2)
+            with p1:
+                strategy_params["fast"] = st.number_input("短均线", 2, 60, 5, 1, key="lib_ma_fast")
+            with p2:
+                strategy_params["slow"] = st.number_input("长均线", 5, 250, 20, 1, key="lib_ma_slow")
+        elif strategy_name == "RSI超卖反弹":
+            strategy_params["lower"] = st.number_input("RSI 超卖阈值", 5, 50, 30, 1, key="lib_rsi_lower")
+
+        if st.button("运行独立选股", type="primary", use_container_width=True, key="lib_run_screen"):
+            with st.spinner("正在按策略库规则扫描股票池..."):
+                if pool_mode == "手动股票池":
+                    codes = [part.strip() for part in custom_codes.replace("，", ",").split(",") if part.strip()]
+                else:
+                    codes = default_history_codes(provider, scan_limit)
+                lib_result = screen_strategy_library_from_history(
+                    provider,
+                    strategy_name,
+                    codes,
+                    end_date,
+                    scan_limit,
+                    recent_signal_days,
+                    strategy_params,
+                    include_watchlist,
+                )
+            st.session_state["lib_screen_result"] = lib_result
+            st.session_state["lib_screen_strategy"] = strategy_name
+
+    lib_result = st.session_state.get("lib_screen_result", pd.DataFrame())
+    if not lib_result.empty:
+        selected = lib_result[lib_result["状态"] == "入选"]
+        candidates = lib_result[lib_result["状态"] != "入选"]
+        with st.container(border=True):
+            panel_title("独立选股结果", f"{st.session_state.get('lib_screen_strategy', '策略')}：入选 {len(selected)} 只，候选/观察 {len(candidates)} 只")
+            st.dataframe(style_result_table(lib_result), use_container_width=True, hide_index=True)
+            csv = lib_result.to_csv(index=False).encode("utf-8-sig")
+            st.download_button("导出独立选股 CSV", csv, "strategy_library_screen_result.csv", "text/csv", use_container_width=True)
+
+        with st.container(border=True):
+            panel_title("股票详情", "从独立选股结果中选择股票，查看该股日线走势。")
+            options = [option_from_result_row(row) for _, row in lib_result.head(120).iterrows()]
+            selected_option = st.selectbox("选择股票查看详情", options, key="lib_stock_detail_select")
+            selected_code = extract_code_from_option(selected_option)
+            matched = lib_result[lib_result["代码"].astype(str) == selected_code]
+            selected_name = str(matched.iloc[0].get("名称", selected_code)) if not matched.empty else selected_code
+            render_stock_detail(provider, selected_code, selected_name, key="lib_stock_detail")
+    elif "lib_screen_result" in st.session_state:
+        with st.container(border=True):
+            st.warning("当前策略和股票池没有筛出结果。可以放宽信号窗口，或开启观察池。")
 
 
 def page_risk() -> None:
@@ -736,6 +1013,8 @@ def main() -> None:
         page_strategy_intro()
     elif page == "选股":
         page_screener()
+    elif page == "个股详情":
+        page_stock_detail()
     elif page == "回测":
         page_backtest()
     elif page == "策略库":
