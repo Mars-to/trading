@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -62,14 +63,21 @@ def screen_six_step_with_diagnostics(
     working = working[working["pct_chg"].between(params.min_pct_chg, params.max_pct_chg)].copy()
     add_step("涨幅控制", working, f"{params.min_pct_chg:.1f}% - {params.max_pct_chg:.1f}%")
 
-    working = working[working["total_market_value_billion"] < params.max_market_value_billion].copy()
-    add_step("市值过滤", working, f"总市值 < {params.max_market_value_billion:.0f}亿元")
+    # 降级数据源可能缺市值/量比/换手字段。缺失时放行但标注"未验证"，绝不能用假数据顶替过滤。
+    mv = working["total_market_value_billion"]
+    working = working[mv.isna() | (mv < params.max_market_value_billion)].copy()
+    mv_missing = int(working["total_market_value_billion"].isna().sum())
+    add_step("市值过滤", working, f"总市值 < {params.max_market_value_billion:.0f}亿元" + (f"（{mv_missing} 只缺市值数据，未过滤）" if mv_missing else ""))
 
-    working = working[working["volume_ratio"] > params.min_volume_ratio].copy()
-    add_step("量能放大", working, f"量比 > {params.min_volume_ratio:.1f}")
+    vr = working["volume_ratio"]
+    working = working[vr.isna() | (vr > params.min_volume_ratio)].copy()
+    vr_missing = int(working["volume_ratio"].isna().sum())
+    add_step("量能放大", working, f"量比 > {params.min_volume_ratio:.1f}" + (f"（{vr_missing} 只缺量比数据，未过滤）" if vr_missing else ""))
 
-    working = working[working["turnover_rate"].between(params.min_turnover, params.max_turnover)].copy()
-    add_step("换手充分", working, f"{params.min_turnover:.1f}% - {params.max_turnover:.1f}%")
+    tr = working["turnover_rate"]
+    working = working[tr.isna() | tr.between(params.min_turnover, params.max_turnover)].copy()
+    tr_missing = int(working["turnover_rate"].isna().sum())
+    add_step("换手充分", working, f"{params.min_turnover:.1f}% - {params.max_turnover:.1f}%" + (f"（{tr_missing} 只缺换手数据，未过滤）" if tr_missing else ""))
 
     if working.empty:
         return pd.DataFrame(), pd.DataFrame(diagnostics)
@@ -79,14 +87,36 @@ def screen_six_step_with_diagnostics(
     start = (pd.Timestamp.today() - pd.Timedelta(days=params.lookback_days * 2)).date()
     rows: list[dict] = []
 
-    for row in scored.itertuples(index=False):
+    def validate_candidate(row) -> tuple:
         bars = provider.fetch_daily_bars(row.code, start, end).tail(params.lookback_days)
         has_limit_up = bool((bars["pct_chg"] >= params.limit_up_pct).any()) if not bars.empty else False
+        bars_synthetic = bool(bars.attrs.get("synthetic"))
         intraday = provider.intraday_strength(row.code)
-        passed = has_limit_up and (intraday.passed or not params.require_intraday_strength)
+        return row, has_limit_up, bars_synthetic, intraday
+
+    candidates = list(scored.itertuples(index=False))
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        validated = list(executor.map(validate_candidate, candidates))
+
+    for row, has_limit_up, bars_synthetic, intraday in validated:
+        passed = has_limit_up and not bars_synthetic and (intraday.passed or not params.require_intraday_strength)
+
+        unverified = []
+        if pd.isna(row.total_market_value_billion):
+            unverified.append("市值")
+        if pd.isna(row.volume_ratio):
+            unverified.append("量比")
+        if pd.isna(row.turnover_rate):
+            unverified.append("换手")
+        if bars_synthetic:
+            unverified.append("历史股性")
+        if "不可用" in intraday.note:
+            unverified.append("分时")
 
         reason_parts = []
-        if not has_limit_up:
+        if bars_synthetic:
+            reason_parts.append("日线数据不可用")
+        elif not has_limit_up:
             reason_parts.append("近30日无涨停")
         if params.require_intraday_strength and not intraday.passed:
             reason_parts.append("分时未通过")
@@ -95,10 +125,10 @@ def screen_six_step_with_diagnostics(
 
         score = 0
         score += 20 if params.min_pct_chg <= row.pct_chg <= params.max_pct_chg else 0
-        score += 20 if has_limit_up else 0
-        score += 15 if row.total_market_value_billion < params.max_market_value_billion else 0
-        score += 15 if row.volume_ratio > params.min_volume_ratio else 0
-        score += 15 if params.min_turnover <= row.turnover_rate <= params.max_turnover else 0
+        score += 20 if has_limit_up and not bars_synthetic else 0
+        score += 15 if pd.notna(row.total_market_value_billion) and row.total_market_value_billion < params.max_market_value_billion else 0
+        score += 15 if pd.notna(row.volume_ratio) and row.volume_ratio > params.min_volume_ratio else 0
+        score += 15 if pd.notna(row.turnover_rate) and params.min_turnover <= row.turnover_rate <= params.max_turnover else 0
         score += 15 if intraday.passed else int(max(0, min(12, intraday.above_vwap_ratio * 12)))
 
         if passed or include_near_misses:
@@ -112,13 +142,14 @@ def screen_six_step_with_diagnostics(
                     "涨幅%": row.pct_chg,
                     "量比": row.volume_ratio,
                     "换手率%": row.turnover_rate,
-                    "总市值(亿元)": round(row.total_market_value_billion, 2),
-                    "流通市值(亿元)": round(row.float_market_value_billion, 2),
+                    "总市值(亿元)": round(row.total_market_value_billion, 2) if pd.notna(row.total_market_value_billion) else np.nan,
+                    "流通市值(亿元)": round(row.float_market_value_billion, 2) if pd.notna(row.float_market_value_billion) else np.nan,
                     "近30日涨停": "是" if has_limit_up else "否",
                     "分时强度": intraday.note,
                     "均线上方占比%": round(intraday.above_vwap_ratio * 100, 1),
                     "14:30后新高": "是" if intraday.high_after_1430 else "否",
                     "回踩支撑": "是" if intraday.support_held else "否",
+                    "数据未验证项": "、".join(unverified) if unverified else "无",
                     "未入选原因": "、".join(reason_parts),
                 }
             )

@@ -9,3 +9,8 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.log
+
+# 本地个人数据（持仓、推送密钥、扫描结果）
+positions.json
+scan_config.json
+scans/

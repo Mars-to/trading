@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Iterable
@@ -34,16 +35,30 @@ class AStockDataProvider:
     def __init__(self, timeout: int = 8) -> None:
         self.timeout = timeout
         self.last_status = DataSourceStatus("unknown", "尚未请求数据")
-        self.session = requests.Session()
-        self.session.headers.update(
-            {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
-                ),
-                "Referer": "https://quote.eastmoney.com/",
-            }
-        )
+        self._thread_local = threading.local()
+        self._daily_cache: dict[tuple, pd.DataFrame] = {}
+        self._cache_lock = threading.Lock()
+
+    @property
+    def session(self) -> requests.Session:
+        # requests.Session 不保证线程安全，按线程各持一个，供并发筛选使用。
+        session = getattr(self._thread_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            session.headers.update(
+                {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126 Safari/537.36"
+                    ),
+                    "Referer": "https://quote.eastmoney.com/",
+                }
+            )
+            self._thread_local.session = session
+        return session
+
+    def is_degraded(self) -> bool:
+        return self.last_status.source in ("sina", "demo")
 
     def fetch_market_snapshot(self, limit: int = 5000) -> pd.DataFrame:
         errors: list[str] = []
@@ -69,7 +84,16 @@ class AStockDataProvider:
         self.last_status = DataSourceStatus("demo", f"公开行情源不可用，已切换演示数据：{'；'.join(errors[:3])}", tuple(errors))
         return result
 
-    def fetch_daily_bars(self, code: str, start: date | str, end: date | str) -> pd.DataFrame:
+    def fetch_daily_bars(self, code: str, start: date | str, end: date | str, use_cache: bool = True) -> pd.DataFrame:
+        cache_key = (code, str(start), str(end), date.today().isoformat())
+        if use_cache:
+            with self._cache_lock:
+                cached = self._daily_cache.get(cache_key)
+            if cached is not None:
+                result = cached.copy()
+                result.attrs.update(cached.attrs)
+                return result
+
         errors: list[str] = []
         for source_name, fetcher in (
             ("eastmoney", self._fetch_eastmoney_daily_bars),
@@ -80,12 +104,19 @@ class AStockDataProvider:
                 if result.empty:
                     raise ValueError("empty kline")
                 result.attrs["source"] = source_name
+                if use_cache:
+                    with self._cache_lock:
+                        if len(self._daily_cache) > 4000:
+                            self._daily_cache.clear()
+                        self._daily_cache[cache_key] = result
                 return result
             except Exception as exc:
                 errors.append(f"{source_name}: {exc}")
 
+        # 演示数据不进缓存，下次调用仍会尝试真实数据源。
         result = self._demo_daily_bars(code, start, end)
         result.attrs["source"] = "demo"
+        result.attrs["synthetic"] = True
         return result
 
     def fetch_intraday_bars(self, code: str) -> pd.DataFrame:
@@ -99,12 +130,16 @@ class AStockDataProvider:
                 if result.empty:
                     raise ValueError("empty intraday")
                 result.attrs["source"] = source_name
+                if source_name == "sina":
+                    # 新浪源只有最新一笔快照，分时曲线是插值合成的，不能用于分时强度验证。
+                    result.attrs["synthetic"] = True
                 return result
             except Exception as exc:
                 errors.append(f"{source_name}: {exc}")
 
         result = self._demo_intraday_bars(code)
         result.attrs["source"] = "demo"
+        result.attrs["synthetic"] = True
         return result
 
     def source_capabilities(self) -> pd.DataFrame:
@@ -112,8 +147,8 @@ class AStockDataProvider:
             [
                 {"数据源": "东方财富", "实时快照": "支持", "历史K线": "支持", "分时": "支持", "用途": "主数据源"},
                 {"数据源": "腾讯行情", "实时快照": "支持", "历史K线": "支持", "分时": "不支持", "用途": "行情和回测兜底"},
-                {"数据源": "新浪行情", "实时快照": "支持", "历史K线": "不支持", "分时": "支持", "用途": "实时和分时兜底"},
-                {"数据源": "演示数据", "实时快照": "支持", "历史K线": "支持", "分时": "支持", "用途": "离线兜底"},
+                {"数据源": "新浪行情", "实时快照": "缺市值/换手/量比", "历史K线": "不支持", "分时": "合成，不参与验证", "用途": "降级兜底，结果仅供参考"},
+                {"数据源": "演示数据", "实时快照": "随机生成", "历史K线": "随机生成", "分时": "随机生成", "用途": "离线演示，禁止用于实盘"},
             ]
         )
 
@@ -254,8 +289,10 @@ class AStockDataProvider:
                         "volume": volume,
                         "amount": amount,
                         "amplitude": ((high - low) / prev_close * 100) if prev_close else 0,
+                        # 新浪快照没有换手率、量比和市值字段，保留 NaN 让上层跳过对应过滤并标注"未验证"，
+                        # 绝不能填充假数据，否则筛选结果不可信。
                         "turnover_rate": np.nan,
-                        "volume_ratio": 1.0,
+                        "volume_ratio": np.nan,
                         "total_market_value": np.nan,
                         "float_market_value": np.nan,
                         "speed": 0.0,
@@ -268,11 +305,7 @@ class AStockDataProvider:
                 break
         if not rows:
             raise ValueError("empty sina snapshot")
-        data = pd.DataFrame(rows)
-        data["total_market_value"] = data["total_market_value"].fillna(199 * 100_000_000)
-        data["float_market_value"] = data["float_market_value"].fillna(120 * 100_000_000)
-        data["turnover_rate"] = data["turnover_rate"].fillna(6.0)
-        return self._normalise_snapshot(data)
+        return self._normalise_snapshot(pd.DataFrame(rows))
 
     def _fetch_eastmoney_daily_bars(self, code: str, start: date | str, end: date | str) -> pd.DataFrame:
         url = "https://push2his.eastmoney.com/api/qt/stock/kline/get"
@@ -400,6 +433,9 @@ class AStockDataProvider:
         data = self.fetch_intraday_bars(code)
         if data.empty or len(data) < 30:
             return IntradaySignal(False, 0, False, False, "分时数据不足")
+        if data.attrs.get("synthetic"):
+            # 合成分时（新浪兜底/演示）不参与验证：既不放行也不给分，如实标注。
+            return IntradaySignal(False, 0.0, False, False, "分时不可用（数据源降级，未验证）")
 
         above_vwap_ratio = float((data["price"] >= data["avg_price"]).mean())
         cutoff = data["datetime"].dt.time >= datetime.strptime("14:30", "%H:%M").time()
@@ -412,8 +448,6 @@ class AStockDataProvider:
         support_held = bool((after_refresh["price"] >= after_support * 0.995).all()) if not after_refresh.empty else False
         passed = above_vwap_ratio >= 0.85 and high_after_1430 and support_held
         note = "通过" if passed else "未通过"
-        if data.attrs.get("source") == "demo":
-            note += "（演示分时）"
         return IntradaySignal(passed, above_vwap_ratio, high_after_1430, support_held, note)
 
     def _normalise_snapshot(self, data: pd.DataFrame) -> pd.DataFrame:

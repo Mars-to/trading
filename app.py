@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -9,6 +11,8 @@ import streamlit as st
 
 from src.backtester import BacktestConfig, run_backtest
 from src.data_provider import AStockDataProvider
+from src.portfolio_backtester import PortfolioConfig, run_portfolio_backtest
+from src.position_monitor import SellRules, evaluate_positions
 from src.strategies import (
     STRATEGY_LIBRARY,
     SixStepParams,
@@ -17,6 +21,8 @@ from src.strategies import (
     screen_six_step_from_history,
     screen_six_step_with_diagnostics,
 )
+
+POSITIONS_PATH = Path(__file__).resolve().parent / "positions.json"
 
 
 st.set_page_config(
@@ -366,8 +372,35 @@ def panel_title(title: str, caption: str | None = None) -> None:
         st.markdown(f"<div class='panel-caption'>{caption}</div>", unsafe_allow_html=True)
 
 
+def render_source_warning(provider: AStockDataProvider) -> None:
+    source = provider.last_status.source
+    if source == "demo":
+        st.error(
+            "🚨 **当前数据为演示数据（随机生成）**：所有真实行情源均不可用，"
+            "下方任何选股/信号结果都不可用于实际交易！请检查网络后重试。"
+        )
+    elif source == "sina":
+        st.warning(
+            "⚠️ **数据源已降级到新浪**：缺少市值、换手率、量比字段（相关过滤未生效，"
+            "结果表中已标注\"数据未验证项\"），分时验证不可用。结果仅供参考，勿直接按此下单。"
+        )
+
+
+def load_positions() -> list[dict]:
+    if POSITIONS_PATH.exists():
+        try:
+            return json.loads(POSITIONS_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            return []
+    return []
+
+
+def save_positions(positions: list[dict]) -> None:
+    POSITIONS_PATH.write_text(json.dumps(positions, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
 def sidebar_nav() -> str:
-    pages = ["策略说明", "选股", "个股详情", "回测", "策略库", "风险提示"]
+    pages = ["策略说明", "选股", "持仓监控", "组合回测", "个股详情", "回测", "策略库", "风险提示"]
     if "active_page" not in st.session_state:
         st.session_state["active_page"] = "选股"
 
@@ -712,6 +745,7 @@ def page_screener() -> None:
     source_message = st.session_state.get("screen_source")
     if source_message:
         st.info(f"{st.session_state.get('screen_mode', mode)}：{source_message}")
+    render_source_warning(provider)
 
     render_data_source_support(provider)
 
@@ -990,6 +1024,214 @@ def page_strategy_library() -> None:
             st.warning("当前策略和股票池没有筛出结果。可以放宽信号窗口，或开启观察池。")
 
 
+def page_positions() -> None:
+    page_header("持仓监控", "输入持仓，系统按尾盘战法纪律实时给出 卖出 / 警惕 / 持有 信号", "卖点信号", None)
+    provider = get_provider()
+
+    with st.container(border=True):
+        panel_title("卖出纪律参数", "任一卖出条件触发即提示卖出，警惕信号提示短线转弱。")
+        c1, c2, c3, c4, c5 = st.columns(5)
+        with c1:
+            stop_loss = st.number_input("止损%", 0.0, 50.0, 4.0, 0.5, key="pos_stop") / 100
+        with c2:
+            take_profit = st.number_input("止盈%", 0.0, 100.0, 8.0, 0.5, key="pos_take") / 100
+        with c3:
+            max_days = st.number_input("最长持有交易日", 1, 30, 3, 1, key="pos_days")
+        with c4:
+            ma_window = st.number_input("均线止损周期", 3, 60, 5, 1, key="pos_ma")
+        with c5:
+            check_vwap = st.toggle("盘中均价线预警", True, key="pos_vwap")
+        rules = SellRules(
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            max_holding_days=int(max_days),
+            ma_exit_window=int(ma_window),
+            check_intraday_vwap=check_vwap,
+        )
+
+    with st.container(border=True):
+        panel_title("我的持仓", "编辑后自动保存到本地 positions.json，下次打开自动加载。")
+        if "positions" not in st.session_state:
+            st.session_state["positions"] = load_positions()
+        default_rows = st.session_state["positions"] or [{"code": "", "name": "", "cost": 0.0, "buy_date": date.today().isoformat()}]
+        edited = st.data_editor(
+            pd.DataFrame(default_rows),
+            num_rows="dynamic",
+            use_container_width=True,
+            column_config={
+                "code": st.column_config.TextColumn("代码", help="如 000001"),
+                "name": st.column_config.TextColumn("名称备注"),
+                "cost": st.column_config.NumberColumn("成本价", min_value=0.0, format="%.2f"),
+                "buy_date": st.column_config.TextColumn("买入日期", help="YYYY-MM-DD"),
+            },
+            key="pos_editor",
+        )
+        positions = [row for row in edited.to_dict("records") if str(row.get("code", "")).strip()]
+        if positions != st.session_state["positions"]:
+            st.session_state["positions"] = positions
+            save_positions(positions)
+
+        run_check = st.button("检查卖点信号", type="primary", use_container_width=True, key="pos_check")
+
+    if run_check and positions:
+        with st.spinner("正在获取行情并评估持仓..."):
+            advices = evaluate_positions(provider, positions, rules)
+        render_source_warning(provider)
+
+        sell_count = sum(1 for a in advices if a.action == "卖出")
+        warn_count = sum(1 for a in advices if a.action == "警惕")
+        metric_cols = st.columns(3)
+        with metric_cols[0]:
+            metric_tile_colored("建议卖出", str(sell_count), "red" if sell_count else "green")
+        with metric_cols[1]:
+            metric_tile_colored("警惕", str(warn_count), "amber")
+        with metric_cols[2]:
+            metric_tile_colored("持有", str(len(advices) - sell_count - warn_count), "green")
+
+        for advice in advices:
+            tone = {"卖出": "🔴", "警惕": "🟡", "持有": "🟢"}.get(advice.action, "⚪")
+            with st.container(border=True):
+                head_cols = st.columns([2, 1, 1, 1, 1])
+                with head_cols[0]:
+                    st.markdown(f"### {tone} {advice.code} {advice.name} — **{advice.action}**")
+                with head_cols[1]:
+                    metric_tile_colored("现价", f"{advice.current_price:.2f}", "")
+                with head_cols[2]:
+                    metric_tile_colored("盈亏", f"{advice.pnl_pct:+.2%}", "green" if advice.pnl_pct >= 0 else "red")
+                with head_cols[3]:
+                    metric_tile_colored(f"MA{rules.ma_exit_window}", f"{advice.ma_value:.2f}", "blue")
+                with head_cols[4]:
+                    metric_tile_colored("已持有", f"{advice.holding_days}日", "amber")
+                for reason in advice.reasons:
+                    st.markdown(f"- {reason}")
+                st.caption(f"价格来源：{advice.price_source}；{advice.intraday_note}")
+    elif run_check:
+        st.info("请先在上方表格填入持仓（代码、成本价、买入日期）。")
+
+
+def page_portfolio_backtest() -> None:
+    page_header("组合回测", "每个历史交易日全池跑六步筛选，按纪律买卖，验证策略真实胜率", "策略验证", "VERIFY")
+    provider = get_provider()
+
+    with st.container(border=True):
+        panel_title("回测配置", "已建模：滑点、手续费、涨停买不进、跌停卖不出、盘中触发止损止盈。")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            start_date = st.date_input("开始日期", date.today() - timedelta(days=365), key="pf_start")
+            end_date = st.date_input("结束日期", date.today(), key="pf_end")
+            initial_cash = st.number_input("初始本金", 50_000.0, 100_000_000.0, 200_000.0, 50_000.0, key="pf_cash")
+        with c2:
+            max_positions = st.number_input("最大同时持仓数", 1, 20, 5, 1, key="pf_slots")
+            stop_loss = st.number_input("止损%", 0.0, 50.0, 4.0, 0.5, key="pf_stop") / 100
+            take_profit = st.number_input("止盈%", 0.0, 100.0, 8.0, 0.5, key="pf_take") / 100
+        with c3:
+            max_holding = st.number_input("最长持有交易日", 1, 30, 3, 1, key="pf_days")
+            ma_exit = st.number_input("均线止损周期", 3, 60, 5, 1, key="pf_ma")
+            slippage = st.number_input("滑点%", 0.0, 2.0, 0.2, 0.05, key="pf_slip") / 100
+
+        pool_mode = st.segmented_control("股票池", ["自动股票池", "手动股票池"], default="自动股票池", key="pf_pool_mode")
+        if pool_mode == "自动股票池":
+            pool_size = st.slider("股票池大小（自动取实时快照前 N 只）", 50, 500, 150, 50, key="pf_pool_size")
+            custom_codes = ""
+        else:
+            pool_size = 0
+            custom_codes = st.text_area("股票代码，用逗号分隔", "000001,000002,600000,600519,300750", key="pf_codes")
+
+        st.markdown("**六步筛选参数（日线口径）**")
+        params = make_six_step_params("pf_six_", intraday_default=False)
+        run = st.button("运行组合回测", type="primary", use_container_width=True, key="pf_run")
+
+    if not run:
+        st.info(
+            "组合回测用日线数据逐日复现六步筛选（量比=当日量/前5日均量，分时强度无法复现故不参与），"
+            "回答的核心问题是：**这套选股+买卖纪律历史上到底赚不赚钱、胜率多少**。建议先跑一年、150 只股票池。"
+        )
+        return
+
+    if pool_mode == "手动股票池":
+        codes = [part.strip() for part in custom_codes.replace("，", ",").split(",") if part.strip()]
+    else:
+        with st.spinner("正在获取股票池..."):
+            codes = default_history_codes(provider, pool_size)
+    if not codes:
+        st.error("股票池为空，无法回测。")
+        return
+
+    config = PortfolioConfig(
+        initial_cash=initial_cash,
+        max_positions=int(max_positions),
+        stop_loss=stop_loss,
+        take_profit=take_profit,
+        max_holding_days=int(max_holding),
+        ma_exit_window=int(ma_exit),
+        slippage=slippage,
+    )
+    progress_bar = st.progress(0.0, "准备中...")
+    try:
+        result = run_portfolio_backtest(
+            provider,
+            codes,
+            start_date,
+            end_date,
+            params,
+            config,
+            progress=lambda pct, msg: progress_bar.progress(min(pct, 1.0), msg),
+        )
+    except Exception as exc:
+        progress_bar.empty()
+        st.error(f"组合回测失败：{exc}")
+        return
+    progress_bar.empty()
+    render_source_warning(provider)
+
+    metrics = result["metrics"]
+    with st.container(border=True):
+        panel_title("组合绩效", f"股票池实际可用 {result['universe_size']} 只（{len(result['skipped_codes'])} 只无真实数据被剔除）")
+        metric_cols = st.columns(4)
+        metric_items = [
+            ("总收益率", f"{metrics['总收益率']:.2%}", "green" if metrics["总收益率"] >= 0 else "red"),
+            ("年化收益率", f"{metrics['年化收益率']:.2%}", "green" if metrics["年化收益率"] >= 0 else "red"),
+            ("最大回撤", f"{metrics['最大回撤']:.2%}", "red"),
+            ("夏普比率", f"{metrics['夏普比率']:.2f}", "blue"),
+            ("胜率", f"{metrics['胜率']:.2%}", "green" if metrics["胜率"] >= 0.5 else "amber"),
+            ("盈亏比", f"{metrics['盈亏比']:.2f}", "amber"),
+            ("交易次数", f"{metrics['交易次数']}", ""),
+            ("平均单笔收益", f"{metrics['平均单笔收益率%']:.2f}%", "green" if metrics["平均单笔收益率%"] >= 0 else "red"),
+        ]
+        for idx, (label, value, tone) in enumerate(metric_items):
+            with metric_cols[idx % 4]:
+                metric_tile_colored(label, value, tone)
+
+    chart_left, chart_right = st.columns([1.35, 1], gap="large")
+    with chart_left:
+        with st.container(border=True):
+            panel_title("组合净值曲线")
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=result["equity_curve"]["date"], y=result["equity_curve"]["equity"], mode="lines", name="净值", line=dict(color="#185c55", width=3), fill="tozeroy", fillcolor="rgba(24,92,85,0.12)"))
+            fig.update_layout(height=320, margin=dict(l=10, r=10, t=10, b=10), plot_bgcolor="#ffffff", paper_bgcolor="#ffffff")
+            st.plotly_chart(fig, use_container_width=True)
+    with chart_right:
+        with st.container(border=True):
+            panel_title("回撤曲线")
+            dd_fig = go.Figure()
+            dd_fig.add_trace(go.Scatter(x=result["drawdown_curve"]["date"], y=result["drawdown_curve"]["drawdown"], mode="lines", fill="tozeroy", name="回撤", line=dict(color="#b64b3a", width=3), fillcolor="rgba(182,75,58,0.15)"))
+            dd_fig.update_layout(height=320, margin=dict(l=10, r=10, t=10, b=10), yaxis_tickformat=".0%", plot_bgcolor="#ffffff", paper_bgcolor="#ffffff")
+            st.plotly_chart(dd_fig, use_container_width=True)
+
+    with st.container(border=True):
+        panel_title("交易明细", "逐笔买卖记录，含退出原因，可导出复盘。")
+        trades = result["trades"]
+        if trades.empty:
+            st.warning("回测区间内没有触发任何交易。可放宽筛选参数或扩大股票池。")
+        else:
+            st.dataframe(trades, use_container_width=True, hide_index=True)
+            csv = trades.to_csv(index=False).encode("utf-8-sig")
+            st.download_button("导出交易明细 CSV", csv, "portfolio_backtest_trades.csv", "text/csv", use_container_width=True)
+            reason_stats = trades.groupby("退出原因").agg(次数=("盈亏", "size"), 平均盈亏=("盈亏", "mean"), 胜率=("盈亏", lambda s: (s > 0).mean())).reset_index()
+            st.markdown("**按退出原因统计**")
+            st.dataframe(reason_stats, use_container_width=True, hide_index=True)
+
+
 def page_risk() -> None:
     page_header("风险提示", "把系统当研究工具，而不是交易承诺", "仅学习研究", "RISK")
     with st.container(border=True):
@@ -1013,6 +1255,10 @@ def main() -> None:
         page_strategy_intro()
     elif page == "选股":
         page_screener()
+    elif page == "持仓监控":
+        page_positions()
+    elif page == "组合回测":
+        page_portfolio_backtest()
     elif page == "个股详情":
         page_stock_detail()
     elif page == "回测":

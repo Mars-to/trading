@@ -15,6 +15,8 @@ class BacktestConfig:
     holding_days: int = 3
     stop_loss: float = 0.04
     take_profit: float = 0.08
+    slippage: float = 0.002
+    limit_threshold: float = 9.7  # 涨跌幅绝对值超过该值视为涨/跌停，按不可成交处理
 
 
 def run_backtest(
@@ -37,32 +39,49 @@ def run_backtest(
     trade_records: list[dict] = []
 
     for i, row in data.iterrows():
+        open_ = float(row["open"]) if "open" in row and pd.notna(row["open"]) else float(row["close"])
+        high = float(row["high"]) if "high" in row and pd.notna(row["high"]) else float(row["close"])
+        low = float(row["low"]) if "low" in row and pd.notna(row["low"]) else float(row["close"])
         close = float(row["close"])
+        pct_chg = float(row["pct_chg"]) if "pct_chg" in row and pd.notna(row["pct_chg"]) else 0.0
         current_date = row["date"]
 
         if shares > 0:
             holding_count += 1
-            pnl_pct = close / entry_price - 1
+            exit_price = None
             exit_reason = None
-            if pnl_pct <= -config.stop_loss:
-                exit_reason = "止损"
-            elif pnl_pct >= config.take_profit:
-                exit_reason = "止盈"
-            elif holding_count >= config.holding_days:
-                exit_reason = "持有到期"
 
-            if exit_reason:
-                gross = shares * close
+            if pct_chg <= -config.limit_threshold:
+                # 跌停按无法成交处理，持有到下一个交易日再判断。
+                pass
+            else:
+                stop_price = entry_price * (1 - config.stop_loss)
+                take_price = entry_price * (1 + config.take_profit)
+                if config.stop_loss > 0 and open_ <= stop_price:
+                    exit_price, exit_reason = open_, "止损（跳空低开）"
+                elif config.stop_loss > 0 and low <= stop_price:
+                    exit_price, exit_reason = stop_price, "止损"
+                elif config.take_profit > 0 and open_ >= take_price:
+                    exit_price, exit_reason = open_, "止盈（跳空高开）"
+                elif config.take_profit > 0 and high >= take_price:
+                    exit_price, exit_reason = take_price, "止盈"
+                elif holding_count >= config.holding_days:
+                    exit_price, exit_reason = close, "持有到期"
+
+            if exit_reason and exit_price is not None:
+                sell_price = exit_price * (1 - config.slippage)
+                gross = shares * sell_price
                 fee = gross * config.fee_rate
                 sell_amount = gross - fee
                 profit = sell_amount - trade_records[-1]["买入金额"]
+                pnl_pct = sell_amount / trade_records[-1]["买入金额"] - 1
                 cash += sell_amount
                 trade_records[-1].update(
                     {
                         "卖出日期": current_date,
-                        "卖出价": round(close, 2),
+                        "卖出价": round(sell_price, 2),
                         "卖出金额": round(sell_amount, 2),
-                        "收益率%": round(pnl_pct * 100 - config.fee_rate * 100 * 2, 2),
+                        "收益率%": round(pnl_pct * 100, 2),
                         "盈亏": round(profit, 2),
                         "退出原因": exit_reason,
                     }
@@ -71,14 +90,16 @@ def run_backtest(
                 entry_price = 0.0
                 holding_count = 0
 
-        if shares == 0 and bool(row["signal"]) and i < len(data) - 1:
-            shares = int((cash * (1 - config.fee_rate)) / close / 100) * 100
+        # 信号日收盘买入（尾盘战法即尾盘确认后买入）；涨停封板视为买不进。
+        if shares == 0 and bool(row["signal"]) and i < len(data) - 1 and pct_chg < config.limit_threshold:
+            buy_price = close * (1 + config.slippage)
+            shares = int((cash / (1 + config.fee_rate)) / buy_price / 100) * 100
             if shares > 0:
-                cost = shares * close
+                cost = shares * buy_price
                 fee = cost * config.fee_rate
                 buy_amount = cost + fee
                 cash -= buy_amount
-                entry_price = close
+                entry_price = buy_price
                 holding_count = 0
                 trade_records.append(
                     {
@@ -99,19 +120,19 @@ def run_backtest(
 
     if shares > 0:
         last = data.iloc[-1]
-        close = float(last["close"])
-        gross = shares * close
+        sell_price = float(last["close"]) * (1 - config.slippage)
+        gross = shares * sell_price
         fee = gross * config.fee_rate
         sell_amount = gross - fee
-        pnl_pct = close / entry_price - 1
         profit = sell_amount - trade_records[-1]["买入金额"]
+        pnl_pct = sell_amount / trade_records[-1]["买入金额"] - 1
         cash += sell_amount
         trade_records[-1].update(
             {
                 "卖出日期": last["date"],
-                "卖出价": round(close, 2),
+                "卖出价": round(sell_price, 2),
                 "卖出金额": round(sell_amount, 2),
-                "收益率%": round(pnl_pct * 100 - config.fee_rate * 100 * 2, 2),
+                "收益率%": round(pnl_pct * 100, 2),
                 "盈亏": round(profit, 2),
                 "退出原因": "期末平仓",
             }
