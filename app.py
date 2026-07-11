@@ -129,6 +129,18 @@ h1, h2, h3 { color: var(--ink); letter-spacing: 0; }
   font-weight: 700;
   margin-top: 8px;
 }
+.source-pill {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: #f7fbfa;
+  color: var(--primary);
+  font-size: 13px;
+  font-weight: 700;
+  padding: 5px 10px;
+  margin: 0 6px 8px 0;
+}
 .hero-bar {
   display: flex;
   justify-content: space-between;
@@ -377,12 +389,32 @@ def sidebar_nav() -> str:
         """
         <div class="side-source-card">
           <div class="side-source-label">数据源</div>
-          <div class="side-source-value">东方财富 / 历史K线</div>
+          <div class="side-source-value">东方财富 / 腾讯 / 新浪</div>
         </div>
         """,
         unsafe_allow_html=True,
     )
     return st.session_state["active_page"]
+
+
+def render_data_source_support(provider: AStockDataProvider) -> None:
+    with st.container(border=True):
+        panel_title("多数据源支撑", "按顺序自动兜底：主源失败后尝试备用源，最后才进入演示数据。")
+        st.markdown(
+            """
+            <span class="source-pill">东方财富：实时 / 历史 / 分时</span>
+            <span class="source-pill">腾讯行情：实时 / 历史</span>
+            <span class="source-pill">新浪行情：实时 / 分时</span>
+            <span class="source-pill">演示数据：离线兜底</span>
+            """,
+            unsafe_allow_html=True,
+        )
+        st.dataframe(provider.source_capabilities(), use_container_width=True, hide_index=True)
+        status = provider.last_status
+        if status.source != "unknown":
+            st.info(f"最近命中：{status.message}")
+            if status.attempts:
+                st.caption("；".join(status.attempts[:4]))
 
 
 def render_funnel(diagnostics: pd.DataFrame) -> None:
@@ -501,6 +533,8 @@ def page_screener() -> None:
     source_message = st.session_state.get("screen_source")
     if source_message:
         st.info(f"{st.session_state.get('screen_mode', mode)}：{source_message}")
+
+    render_data_source_support(provider)
 
     diagnostics = st.session_state.get("screen_diagnostics", pd.DataFrame())
     if not diagnostics.empty:
